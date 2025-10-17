@@ -7,6 +7,15 @@
 (define-constant err-not-matured (err u105))
 (define-constant err-invalid-amount (err u106))
 
+(define-constant err-already-listed (err u107))
+(define-constant err-not-listed (err u108))
+(define-constant err-invalid-price (err u109))
+(define-constant err-insufficient-holdings (err u110))
+
+(define-data-var listing-counter uint u0)
+(define-data-var platform-fees-collected uint u0)
+
+
 (define-data-var bond-counter uint u0)
 (define-data-var total-bonds-issued uint u0)
 
@@ -143,3 +152,77 @@
         (asserts! (is-eq tx-sender contract-owner) err-owner-only)
         (try! (as-contract (stx-transfer? amount tx-sender contract-owner)))
         (ok true)))
+
+(define-map listings uint {
+    seller: principal,
+    bond-id: uint,
+    quantity: uint,
+    asking-price: uint,
+    is-active: bool
+})
+
+(define-map seller-listings principal (list 50 uint))
+
+(define-public (list-bond-for-sale (bond-id uint) (quantity uint) (asking-price uint))
+    (let ((bond (unwrap! (map-get? bonds bond-id) err-not-found))
+          (holdings (default-to u0 (map-get? bond-holdings {bond-id: bond-id, holder: tx-sender})))
+          (listing-id (+ (var-get listing-counter) u1)))
+        (asserts! (>= holdings quantity) err-insufficient-holdings)
+        (asserts! (> quantity u0) err-invalid-amount)
+        (asserts! (> asking-price u0) err-invalid-price)
+        (map-set listings listing-id {
+            seller: tx-sender,
+            bond-id: bond-id,
+            quantity: quantity,
+            asking-price: asking-price,
+            is-active: true
+        })
+        (var-set listing-counter listing-id)
+        (let ((current-listings (default-to (list) (map-get? seller-listings tx-sender))))
+            (map-set seller-listings tx-sender 
+                (unwrap! (as-max-len? (append current-listings listing-id) u50) err-insufficient-funds)))
+        (ok listing-id)))
+
+(define-public (cancel-listing (listing-id uint))
+    (let ((listing (unwrap! (map-get? listings listing-id) err-not-listed)))
+        (asserts! (is-eq tx-sender (get seller listing)) err-owner-only)
+        (asserts! (get is-active listing) err-not-listed)
+        (map-set listings listing-id (merge listing {is-active: false}))
+        (ok true)))
+
+(define-public (buy-from-listing (listing-id uint))
+    (let ((listing (unwrap! (map-get? listings listing-id) err-not-listed))
+          (seller (get seller listing))
+          (bond-id (get bond-id listing))
+          (quantity (get quantity listing))
+          (asking-price (get asking-price listing))
+          (platform-fee (/ (* asking-price u2) u100))
+          (seller-proceeds (- asking-price platform-fee))
+          (seller-holdings (default-to u0 (map-get? bond-holdings {bond-id: bond-id, holder: seller})))
+          (buyer-holdings (default-to u0 (map-get? bond-holdings {bond-id: bond-id, holder: tx-sender}))))
+        (asserts! (get is-active listing) err-not-listed)
+        (asserts! (>= seller-holdings quantity) err-insufficient-holdings)
+        (asserts! (not (is-eq tx-sender seller)) err-owner-only)
+        (try! (stx-transfer? asking-price tx-sender seller))
+        (try! (stx-transfer? platform-fee seller contract-owner))
+        (map-set bond-holdings {bond-id: bond-id, holder: seller} 
+            (- seller-holdings quantity))
+        (map-set bond-holdings {bond-id: bond-id, holder: tx-sender} 
+            (+ buyer-holdings quantity))
+        (map-set listings listing-id (merge listing {is-active: false}))
+        (var-set platform-fees-collected (+ (var-get platform-fees-collected) platform-fee))
+        (let ((buyer-bonds (default-to (list) (map-get? holder-bonds tx-sender))))
+            (if (is-none (index-of buyer-bonds bond-id))
+                (map-set holder-bonds tx-sender 
+                    (unwrap! (as-max-len? (append buyer-bonds bond-id) u100) err-insufficient-funds))
+                true))
+        (ok true)))
+
+(define-read-only (get-listing (listing-id uint))
+    (map-get? listings listing-id))
+
+(define-read-only (get-seller-listings (seller principal))
+    (default-to (list) (map-get? seller-listings seller)))
+
+(define-read-only (get-platform-fees)
+    (var-get platform-fees-collected))
