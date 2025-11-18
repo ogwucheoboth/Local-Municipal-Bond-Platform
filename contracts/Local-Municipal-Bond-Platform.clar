@@ -12,6 +12,10 @@
 (define-constant err-invalid-price (err u109))
 (define-constant err-insufficient-holdings (err u110))
 
+(define-constant err-not-authorized-rater (err u111))
+(define-constant err-invalid-rating (err u112))
+(define-constant err-agency-exists (err u113))
+
 (define-data-var listing-counter uint u0)
 (define-data-var platform-fees-collected uint u0)
 
@@ -226,3 +230,74 @@
 
 (define-read-only (get-platform-fees)
     (var-get platform-fees-collected))
+
+(define-map rating-agencies principal bool)
+(define-map bond-ratings uint {
+    rating-score: uint,
+    rater: principal,
+    rating-block: uint,
+    confidence-level: uint,
+    outlook: (string-ascii 20)
+})
+(define-map bond-rating-history {bond-id: uint, rating-index: uint} {
+    rating-score: uint,
+    rater: principal,
+    rating-block: uint,
+    timestamp-block: uint
+})
+(define-map bond-rating-count uint uint)
+
+(define-public (authorize-rating-agency (agency principal))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (is-none (map-get? rating-agencies agency)) err-agency-exists)
+        (map-set rating-agencies agency true)
+        (ok true)))
+
+(define-public (revoke-rating-agency (agency principal))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (map-delete rating-agencies agency)
+        (ok true)))
+
+(define-public (rate-bond (bond-id uint) (rating-score uint) (confidence-level uint) (outlook (string-ascii 20)))
+    (let ((bond (unwrap! (map-get? bonds bond-id) err-not-found))
+          (is-authorized (default-to false (map-get? rating-agencies tx-sender)))
+          (history-count (default-to u0 (map-get? bond-rating-count bond-id))))
+        (asserts! is-authorized err-not-authorized-rater)
+        (asserts! (and (>= rating-score u1) (<= rating-score u100)) err-invalid-rating)
+        (asserts! (and (>= confidence-level u1) (<= confidence-level u100)) err-invalid-rating)
+        (map-set bond-ratings bond-id {
+            rating-score: rating-score,
+            rater: tx-sender,
+            rating-block: stacks-block-height,
+            confidence-level: confidence-level,
+            outlook: outlook
+        })
+        (map-set bond-rating-history {bond-id: bond-id, rating-index: history-count} {
+            rating-score: rating-score,
+            rater: tx-sender,
+            rating-block: stacks-block-height,
+            timestamp-block: stacks-block-height
+        })
+        (map-set bond-rating-count bond-id (+ history-count u1))
+        (ok true)))
+
+(define-read-only (get-bond-rating (bond-id uint))
+    (map-get? bond-ratings bond-id))
+
+(define-read-only (is-rating-agency (agency principal))
+    (default-to false (map-get? rating-agencies agency)))
+
+(define-read-only (get-rating-history (bond-id uint) (index uint))
+    (map-get? bond-rating-history {bond-id: bond-id, rating-index: index}))
+
+(define-read-only (get-rating-history-count (bond-id uint))
+    (default-to u0 (map-get? bond-rating-count bond-id)))
+
+(define-read-only (calculate-risk-adjusted-yield (bond-id uint))
+    (match (map-get? bonds bond-id)
+        bond (match (map-get? bond-ratings bond-id)
+            rating (ok (/ (* (get interest-rate bond) u100) (get rating-score rating)))
+            (ok u0))
+        err-not-found))
